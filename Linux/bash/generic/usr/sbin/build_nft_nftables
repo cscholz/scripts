@@ -50,7 +50,8 @@ define in_tcp_dport     = {21, 22, 25, 587, 465, 110, 995, 4190, 993, 143, 11371
 define in_udp_dport     = {53, 443, 51820}
 define out_tcp_dport    = {22, 25, 465, 587, 53, 80, 443, 4505, 4506}
 define out_udp_dport    = {53, 123}
-define mail_ports       = {25, 465, 587, 993, 995, 143, 110}
+define mail_submission_ports = {465, 587}          # Port 25 bewusst ohne Limit (MX, Postscreen/Rspamd)
+define mail_client_ports     = {143, 993, 110, 995}
 
 # mainly sasl auth failures
 define in_block         = {78.128.113.77, 66.7.148.40, 185.234.219.113, 77.40.3.196, 185.234.219.75, 69.10.46.99, 46.246.70.208, 185.234.216.76, 185.234.217.66, 185.234.219.83, 190.92.27.106, 185.234.219.105, 78.128.113.115, 104.250.108.100, 78.128.113.114, 193.56.28.178, 46.246.70.186, 185.234.217.48, 185.234.216.229, 185.234.219.90, 185.234.219.98, 45.227.253.130, 185.211.245.170, 185.234.219.72, 185.211.245.198, 185.234.219.61, 45.227.253.132, 193.169.255.134, 92.118.38.36, 46.38.144.32, 46.38.144.202, 38.240.0.95, 92.118.38.52, 46.38.144.146, 45.142.195.5, 46.38.144.17, 45.142.195.150, 46.38.144.179, 46.38.144.57, 113.121.240.3, 77.40.36.75, 80.64.203.244, 111.223.115.66, 212.16.186.36, 88.206.137.9, 185.234.219.119, 187.216.113.99, 185.234.219.51, 78.128.113.76, 185.234.218.147, 185.234.216.236, 185.234.216.241, 185.234.219.117, 185.234.219.82, 185.234.219.91, 185.234.216.103, 80.82.78.85, 157.230.101.167, 68.183.2.153, 185.234.216.206, 92.118.38.35, 185.234.219.64, 45.227.253.116, 185.234.218.126, 185.234.216.99, 45.227.253.117, 193.169.252.176, 80.82.77.18, 92.118.38.51, 103.125.191.109, 193.169.255.144, 193.169.255.135, 141.98.9.205, 141.98.9.67, 141.98.9.130, 141.98.9.5, 141.98.9.42, 141.98.9.195, 87.246.7.227, 5.34.207.174, 5.34.205.44, 87.246.7.246, 212.70.149.57, 87.246.7.229, 212.70.149.89}
@@ -193,7 +194,7 @@ table ip filter {
         }
 
         set mailflood4 {
-                type ipv4_addr
+                type ipv4_addr . inet_service
                 flags dynamic, timeout
                 timeout 5m
                 size 65536
@@ -300,9 +301,12 @@ table ip filter {
         tcp dport 22 ct state new accept comment "SSH (general)";
 
         # Mail-Ports: max. 10 neue Verbindungen/min pro Quelle (SASL-Brute-Force-Bremse)
-        tcp dport {$mail_ports} ct state new \
-            update @mailflood4 { ip saddr limit rate over 10/minute burst 5 packets } \
-            jump log-drop-mailflood comment "mail: exceed per-source rate";
+        tcp dport {$mail_submission_ports} ct state new \
+            update @mailflood4 { ip saddr . tcp dport limit rate over 30/minute burst 20 packets } \
+            jump log-drop-mailflood comment "mail submission: exceed per-source rate";
+        tcp dport {$mail_client_ports} ct state new \
+            update @mailflood4 { ip saddr . tcp dport limit rate over 120/minute burst 60 packets } \
+            jump log-drop-mailflood comment "mail client: exceed per-source rate";
 
         # Standard services (inkl. WireGuard 51820/udp)
         tcp dport {$in_tcp_dport} ct state new accept comment "standard TCP services";
@@ -695,7 +699,7 @@ table ip6 filter {
         }
 
         set mailflood6 {
-                type ipv6_addr
+                type ipv6_addr . inet_service
                 flags dynamic, timeout
                 timeout 5m
                 size 65536
@@ -782,9 +786,12 @@ table ip6 filter {
         tcp dport 22 ct state new accept comment "SSH (general)";
 
         # Mail-Ports: max. 10 neue Verbindungen/min pro Quelle
-        tcp dport {$mail_ports} ct state new \
-            update @mailflood6 { ip6 saddr limit rate over 10/minute burst 5 packets } \
-            jump log-drop-mailflood comment "mail: exceed per-source rate";
+        tcp dport {$mail_submission_ports} ct state new \
+            update @mailflood6 { ip6 saddr . tcp dport limit rate over 30/minute burst 20 packets } \
+            jump log-drop-mailflood comment "mail submission: exceed per-source rate";
+        tcp dport {$mail_client_ports} ct state new \
+            update @mailflood6 { ip6 saddr . tcp dport limit rate over 120/minute burst 60 packets } \
+            jump log-drop-mailflood comment "mail client: exceed per-source rate";
 
         # Standard services (inkl. WireGuard 51820/udp)
         tcp dport {$in_tcp_dport} ct state new accept comment "standard TCP";
