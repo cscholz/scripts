@@ -1,69 +1,96 @@
 #!/usr/sbin/nft -f
-# Example NFTables Configuration Template
-# Version: 2.0 - Example/Template
+# Optimized nftables Configuration
+# Version: 2.4 - 2026-11-04
+#   - MSS-Clamping für wg0 in forward (IPv4 + IPv6)
+#   - Geo-Block um HK und KP erweitert
+#   - ICMPv6: "ip6 nexthdr icmpv6" entfernt (implizites meta l4proto), ind-* entfernt
+#   - Performance: geoip-mark-output entfernt, GeoIP-Lookup und RPF nur bei ct state new
+#   - Censys-Netze auf aktuelle Liste (16 x IPv4, 4 x IPv6) aktualisiert
+#   - Benannte Sets censys4/6 (build_nft ergänzt ASN-Präfixe) und ET-Dshield/ET-Spamhaus
+#     im Template; ET-Drops jetzt in PHASE 2 statt unerreichbar am Chain-Ende
+#   - Log/Limit-Logik korrigiert: "log … limit … drop" hat nur unterhalb der
+#     Log-Rate verworfen. Jetzt: gedrosseltes Log und unbedingter Verdict getrennt
+#     (zwei Regeln oder Sprung in eine log-drop-Chain)
+#   - Accept-Regeln mit Log: Limit gilt nur noch für das Log, nicht mehr fürs Accept
+#   - Broadcast/Multicast: Drop ohne Limit
+#   - Salt-Regel per Quellport (input) entfernt, Antworten laufen über established
+#   - IPv4 forward "Internet to VPN" nur noch established/related
+#   - SYN-, SSH- und Mail-Limit pro Quelladresse (dynamische Sets statt global/meter)
+#   - WireGuard-Conntrack-Limit entfernt (war durch in_udp_dport wirkungslos)
+#   - Redundante Scan-Regeln (SYN+FIN, SYN+RST, XMAS, NULL) entfernt
+#   - RPF, invalid und IPv6-Scan-Drop aus NAT-Chains in Filter-Prerouting verschoben
+#   - NAT-Postrouting einheitlich auf srcnat-Priorität 100
+#   - IPv4 output: ICMP erlaubt
+#   - "ip6 nexthdr tcp" -> "meta l4proto tcp"
+#   - Bogons auf WAN ergänzt, Port 20 aus in_tcp_dport, trusted_hosts entfernt
+#   - IPv4-ICMP router-advert/-solicit entfernt, IPv6 MLD (link-local) ergänzt
+# Version: 2.3 - 2026-11-04
+#   - SYN-Flood-Schutz: "limit rate over … drop" statt "limit rate … accept"
+#   - Webmail-Browser-Bridge (br-webbrowser, 172.30.0.0/24): NAT, Output zum
+#     Container-Port 3100, Forward ins Internet, Input-Sperre zum Host
+# Version: 2.2 - 2026-04-15
+#   - SYN-Flood-Schutz (IPv4 + IPv6) ergänzt
+#   - Per-source Rate-Limit für Mail-Ports via meter
+#   - admin_hosts_ipv6 von /64 auf /128 verengt
+# Version: 2.1 - 2025-11-26
 # https://www.netfilter.org/projects/nftables/manpage.html
 #
-# This is an example configuration that can be shared publicly.
-# Replace all example values with your actual network configuration.
-#
-# Features:
-# - Optimized rule order for performance
-# - Geo-blocking support
-# - Domain-based firewall rules with DNS resolution
-# - CrowdSec integration
-# - IPv4 and IPv6 support
-# - VPN and Docker network support
+# BETRIEB: Nur über build_nft laden. Es löst die Hostnamen auf, erneuert bei Bedarf
+#   die GeoIP-Daten, befüllt ET- und Censys-Sets und startet den CrowdSec-Bouncer neu
+#   ("flush ruleset" leert dessen Sets).
 
 ##################
 # Variable Def.  #
 ##################
 
-# Admin hosts - Replace with your admin IPs
-define admin_hosts	= {203.0.113.50/32}
+define admin_hosts_ipv4 = {5.252.225.102/32}
+define admin_hosts_ipv6 = {2a03:4000:69:e09:b4a4:c7ff:fe9c:1928/128}
 
-# Services to allow
-define in_tcp_dport	= {22, 25, 80, 443, 587, 993}
-define in_udp_dport	= {53, 443, 51820}
-define out_tcp_dport	= {22, 25, 53, 80, 443, 587}
-define out_udp_dport	= {53, 123}
+define in_tcp_dport     = {21, 22, 25, 587, 465, 110, 995, 4190, 993, 143, 11371, 53, 80, 443}
+define in_udp_dport     = {53, 443, 51820}
+define out_tcp_dport    = {22, 25, 465, 587, 53, 80, 443, 4505, 4506}
+define out_udp_dport    = {53, 123}
+define mail_ports       = {25, 465, 587, 993, 995, 143, 110}
 
-# Blocked IPs - Example bad actors (replace with your blocklist)
-define in_block		= {198.51.100.10, 198.51.100.20, 203.0.113.100}
+# mainly sasl auth failures
+define in_block         = {78.128.113.77, 66.7.148.40, 185.234.219.113, 77.40.3.196, 185.234.219.75, 69.10.46.99, 46.246.70.208, 185.234.216.76, 185.234.217.66, 185.234.219.83, 190.92.27.106, 185.234.219.105, 78.128.113.115, 104.250.108.100, 78.128.113.114, 193.56.28.178, 46.246.70.186, 185.234.217.48, 185.234.216.229, 185.234.219.90, 185.234.219.98, 45.227.253.130, 185.211.245.170, 185.234.219.72, 185.211.245.198, 185.234.219.61, 45.227.253.132, 193.169.255.134, 92.118.38.36, 46.38.144.32, 46.38.144.202, 38.240.0.95, 92.118.38.52, 46.38.144.146, 45.142.195.5, 46.38.144.17, 45.142.195.150, 46.38.144.179, 46.38.144.57, 113.121.240.3, 77.40.36.75, 80.64.203.244, 111.223.115.66, 212.16.186.36, 88.206.137.9, 185.234.219.119, 187.216.113.99, 185.234.219.51, 78.128.113.76, 185.234.218.147, 185.234.216.236, 185.234.216.241, 185.234.219.117, 185.234.219.82, 185.234.219.91, 185.234.216.103, 80.82.78.85, 157.230.101.167, 68.183.2.153, 185.234.216.206, 92.118.38.35, 185.234.219.64, 45.227.253.116, 185.234.218.126, 185.234.216.99, 45.227.253.117, 193.169.252.176, 80.82.77.18, 92.118.38.51, 103.125.191.109, 193.169.255.144, 193.169.255.135, 141.98.9.205, 141.98.9.67, 141.98.9.130, 141.98.9.5, 141.98.9.42, 141.98.9.195, 87.246.7.227, 5.34.207.174, 5.34.205.44, 87.246.7.246, 212.70.149.57, 87.246.7.229, 212.70.149.89}
 
-# Network interfaces - Adjust to your system
-define if_loopback 	= lo
+define if_loopback      = lo
 define net_loopback     = 127.0.0.0/8
 
-define if_ext 	 	= eth0
-define ip_ext	        = 203.0.113.10
-define sub_ext		= 255.255.255.0
+define if_ext           = eth0
+define ip_ext           = 89.58.53.182
+define sub_ext          = 255.255.252.0
 
-# VPN configuration - Example WireGuard
-define if_vpn		= wg0
+define if_vpn           = wg0
 define ip_vpn           = 10.8.0.0/24
 define ip6_vpn          = fd42:42:42::/64
 
-# Docker configuration
-define if_docker	= docker0
-define ip_docker        = 172.17.0.0/16
+define if_docker        = docker0
+define ip_docker        = 172.17.0.0/24
 
-# Private network ranges
-define net_class_a 	= 10.0.0.0/8
-define net_class_b 	= 172.16.0.0/12
-define net_class_c 	= 192.168.0.0/16
-define net_class_d 	= 224.0.0.0/4
-define net_class_e 	= 240.0.0.0/5
+# Webmail-Browser (Chromium-Container), feste Bridge per Compose:
+#   driver_opts: com.docker.network.bridge.name: br-webbrowser
+#   ipam: subnet 172.30.0.0/24
+define if_browser       = br-webbrowser
+define ip_browser       = 172.30.0.0/24
+
+define net_class_a      = 10.0.0.0/8
+define net_class_b      = 172.16.0.0/12
+define net_class_c      = 192.168.0.0/16
+define net_class_d      = 224.0.0.0/4
+define net_class_e      = 240.0.0.0/5
+define net_bogon        = {0.0.0.0/8, 127.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16}
 define broadcast_src    = 0.0.0.0
 define broadcast_dest   = 255.255.255.255
 
-define trusted_hosts = {127.0.0.1}
+# Censys.io port scanning networks
+# Stand 04.11.2026 laut https://docs.censys.com/docs/opt-out-of-data-collection
+define censys_ipv4 = {66.132.148.0/24, 66.132.153.0/24, 66.132.159.0/24, 66.132.172.0/24, 66.132.186.0/24, 66.132.195.0/24, 66.132.224.0/24, 162.142.125.0/24, 167.94.138.0/24, 167.94.145.0/24, 167.94.146.0/24, 167.248.133.0/24, 199.45.154.0/24, 199.45.155.0/24, 206.168.34.0/24, 206.168.35.0/24}
+define censys_ipv6 = {2602:80d:1000:b0cc:e::/80, 2620:96:e000:b0cc:e::/80, 2602:80d:1003::/112, 2602:80d:1004::/112}
 
-# Censys.io port scanning networks (public information)
-define censys_ipv4 = {162.142.125.0/24, 167.94.138.0/24, 167.94.145.0/24, 167.94.146.0/24, 167.248.133.0/24, 199.45.154.0/24, 199.45.155.0/24}
-define censys_ipv6 = {2602:80d:1000:b0cc:e::/80, 2620:96:e000:b0cc:e::/80}
-
-# Attack prevention - Add known attacker networks here
-define attack_networks = {198.51.100.0/24}
+# Attack prevention
+define attack_networks = {185.137.111.0/24}
 
 ####################
 # Purge/Flush      #
@@ -74,43 +101,26 @@ flush ruleset
 # NAT IPv4              #
 #########################
 table ip nat {
-  chain prerouting {
-        type nat hook prerouting priority -150; policy accept;
-
-        # Reverse path filtering
-        fib saddr . iif oif eq 0 counter drop comment "reverse path filtering";
-  }
-  
   chain postrouting {
-        type nat hook postrouting priority -150; policy accept;
+        type nat hook postrouting priority 100; policy accept;
 
         # Enable NAT for VPN over external interface
         ip saddr {$ip_vpn} oifname {$if_ext} masquerade comment "NAT for VPN";
 
         # Enable NAT for Docker over external interface
         ip saddr {$ip_docker} oifname {$if_ext} masquerade comment "NAT for Docker";
+
+        # Enable NAT for webmail-browser over external interface
+        ip saddr {$ip_browser} oifname {$if_ext} masquerade comment "NAT for webmail-browser";
   }
 }
 
-#########################
-# NAT IPv6              #
-#########################
+#######################################################################################
+# NAT IPv6
+#######################################################################################
 table ip6 nat {
-  chain prerouting {
-        type nat hook prerouting priority -100; policy accept;
-
-        # Drop invalid conntrack early
-        ct state invalid log prefix "nft-6/preroute/drop/invalid " limit rate 5/second counter drop comment "invalid conntrack";
-
-        # TCP SYN scan detection
-        tcp flags & (fin|syn|rst|ack) != syn ct state new log prefix "nft-6/preroute/drop/scan " limit rate 5/second counter drop comment "non-SYN new connection";
-
-        # Reverse path filtering
-        fib saddr . iif oif eq 0 counter drop comment "reverse path filtering";
-  }
-  
   chain postrouting {
-        type nat hook postrouting priority -100; policy accept;
+        type nat hook postrouting priority 100; policy accept;
 
         # Enable NAT for VPN over external interface
         ip6 saddr {$ip6_vpn} oifname {$if_ext} masquerade comment "NAT for VPN";
@@ -123,114 +133,462 @@ table ip6 nat {
 #########################
 table ip filter {
 
-	#########################
-	# Geo IP preparation    #
-	#########################
-	# Optional: Include GeoIP files if you use geo-blocking
-	# include "/root/scripts/nftables-geoip/geoip-def-all.nft"
-	# include "/root/scripts/nftables-geoip/geoip-ipv4-interesting.nft"
+        #########################
+        # Geo IP preparation    #
+        #########################
 
-	# chain geoip-mark-output {
-	#        type filter hook output priority -1; policy accept;
-	#        meta mark set ip daddr map @geoip4
-	# }
+        include "/etc/nftables-geoip/geoip-def-all.nft"
+        include "/etc/nftables-geoip/geoip-ipv4-interesting.nft"
 
-	# chain geoip-mark-input {
-	#        type filter hook input priority -1; policy accept;
-	#        meta mark set ip saddr map @geoip4
-	# }
+        chain geoip-mark-input {
+               type filter hook input priority -1; policy accept;
+               # nur neue Verbindungen: nur dort wertet der Geo-Block die Mark aus
+               ct state new meta mark set ip saddr map @geoip4
+        }
 
+        #########################
+        # Blocklisten (Sets)    #
+        #########################
+
+        # Emerging Threats: leer im Template, befüllt durch build_nft nach dem Laden
+        set ET-Dshield {
+                type ipv4_addr
+                flags interval
+                auto-merge
+                comment "Emerging Threats Dshield"
+        }
+
+        set ET-Spamhaus {
+                type ipv4_addr
+                flags interval
+                auto-merge
+                comment "Emerging Threats Spamhaus DROP"
+        }
+
+        # Censys: statische Startwerte, build_nft ergänzt die Präfixe der Censys-ASNs
+        set censys4 {
+                type ipv4_addr
+                flags interval
+                auto-merge
+                comment "Censys scanner networks"
+                elements = $censys_ipv4
+        }
+
+        #########################
+        # Per-source rate sets  #
+        #########################
+
+        set synflood4 {
+                type ipv4_addr
+                flags dynamic, timeout
+                timeout 1m
+                size 65536
+        }
+
+        set sshflood4 {
+                type ipv4_addr
+                flags dynamic, timeout
+                timeout 5m
+                size 65536
+        }
+
+        set mailflood4 {
+                type ipv4_addr
+                flags dynamic, timeout
+                timeout 5m
+                size 65536
+        }
+
+   #########################
+   # Prerouting (RPF)      #
+   #########################
+   chain prerouting {
+        type filter hook prerouting priority -150; policy accept;
+
+        # Reverse path filtering (requires Linux >= 4.10 and nft >= 0.7)
+        ct state new fib saddr . iif oif missing counter drop comment "reverse path filtering (new only)";
+   }
 
    #########################
    # Incoming IPv4-Traffic #
    #########################
-   chain input { 		
+   chain input {
         type filter hook input priority 0; policy drop;
 
-        ################################################################# 
+        #################################################################
         # PHASE 1: Fast Path (most frequent packets)
-        ################################################################# 
-        
+        #################################################################
+
         # Accept loopback immediately
         iifname {$if_loopback} accept comment "loopback traffic";
 
         # Accept established/related connections (majority of packets)
+        # (deckt auch die Antworten des Salt-Masters ab)
         ct state {established, related} accept comment "existing connections";
 
-        ################################################################# 
+        # SSH from Admin Hosts - PRIVILEGED: Before scan detection
+        ip saddr {$admin_hosts_ipv4} tcp dport 22 accept comment "Admin SSH (privileged)";
+
+        #################################################################
         # PHASE 2: Early Drops (malicious traffic)
-        ################################################################# 
-        
+        #################################################################
+
         # Drop invalid connections early
         ct state invalid drop comment "invalid conntrack";
+
+        # Webmail-Browser: keine neuen Verbindungen vom Container zum Host
+        # (gilt für alle Host-Adressen inkl. $ip_ext; Antworten an den docker-proxy
+        # laufen über "existing connections" in PHASE 1)
+        iifname {$if_browser} ct state new limit rate 5/second log prefix "nft/input/drop/browser ";
+        iifname {$if_browser} ct state new drop comment "webmail-browser: no access to host";
 
         # Known attackers blacklist
         ip saddr {$in_block} drop comment "blacklisted IPs";
 
-        # Optional: Geo-blocking (uncomment if using GeoIP)
-        # meta mark {$CN, $RU, $NG, $RO, $IN, $IR, $BY} ct state new drop comment "geo-block";
+        # Emerging Threats (Dshield, Spamhaus DROP), befüllt durch build_nft
+        ip saddr @ET-Dshield drop comment "ET Dshield";
+        ip saddr @ET-Spamhaus drop comment "ET Spamhaus DROP";
 
-        ################################################################# 
+        # Geo-blocking (combined for efficiency)
+        meta mark {$CN, $HK, $KP, $RU, $NG, $RO, $IN, $IR, $BY} ct state new drop comment "geo-block";
+
+        #################################################################
         # PHASE 3: Protocol Validation
-        ################################################################# 
-        
-        # TCP flag validation - scan detection
-        tcp flags & (fin|syn|rst|ack) != syn ct state new log prefix "nft/input/drop/scan-nonsyn " limit rate 5/second drop comment "non-SYN new";
-        tcp flags & (fin|syn) == (fin|syn) log prefix "nft/input/drop/scan-finsyn " limit rate 5/second drop comment "SYN+FIN scan";
-        tcp flags & (syn|rst) == (syn|rst) log prefix "nft/input/drop/scan-synrst " limit rate 5/second drop comment "SYN+RST scan";
-        tcp flags & (fin|syn|rst|psh|ack|urg) == (fin|psh|urg) log prefix "nft/input/drop/xmas " limit rate 5/second drop comment "XMAS scan";
-        tcp flags & (fin|syn|rst|psh|ack|urg) < (fin) log prefix "nft/input/drop/null " limit rate 5/second drop comment "NULL scan";
+        #################################################################
 
-        ################################################################# 
+        # SYN-Flood-Schutz pro Quelle (globaler Schutz: net.ipv4.tcp_syncookies=1)
+        tcp flags & (syn|ack) == syn ct state new \
+            update @synflood4 { ip saddr limit rate over 50/second burst 100 packets } \
+            jump log-drop-synflood comment "SYN flood per source";
+
+        # TCP flag validation: neue Verbindung muss mit reinem SYN beginnen
+        # (deckt auch SYN+FIN, SYN+RST, XMAS und NULL ab)
+        tcp flags & (fin|syn|rst|ack) != syn ct state new limit rate 5/second log prefix "nft/input/drop/scan-nonsyn ";
+        tcp flags & (fin|syn|rst|ack) != syn ct state new drop comment "non-SYN new";
+
+        #################################################################
         # PHASE 4: Network Validation
-        ################################################################# 
-        
+        #################################################################
+
         # Anti-spoofing: drop packets from external interface with our own IP
-        iifname {$if_ext} ip saddr {$ip_ext} log prefix "nft/input/drop/spoofing-self " limit rate 5/second drop comment "spoofing our IP";
+        iifname {$if_ext} ip saddr {$ip_ext} limit rate 5/second log prefix "nft/input/drop/land ";
+        iifname {$if_ext} ip saddr {$ip_ext} drop comment "LAND attack";
 
-        # Block private IPs from external interface (except admin hosts)
-        iifname {$if_ext} ip saddr {$net_class_a, $net_class_b, $net_class_c} ip saddr != {$admin_hosts} log prefix "nft/input/drop/rfc1918 " limit rate 5/second drop comment "RFC1918 from WAN";
+        # Drop RFC1918/bogon addresses on public interface
+        iifname {$if_ext} ip saddr {$net_class_a, $net_class_b, $net_class_c, $net_class_d, $net_class_e, $net_bogon} limit rate 5/second log prefix "nft/input/drop/bogon ";
+        iifname {$if_ext} ip saddr {$net_class_a, $net_class_b, $net_class_c, $net_class_d, $net_class_e, $net_bogon} drop comment "RFC1918/bogon on WAN";
 
-        # Drop bogons
-        iifname {$if_ext} ip saddr {$net_class_d, $net_class_e, $broadcast_src, $broadcast_dest} log prefix "nft/input/drop/bogon " limit rate 5/second drop comment "bogon networks";
+        # Drop broadcast/multicast
+        meta pkttype {broadcast, multicast} counter drop comment "broadcast/multicast";
+        ip saddr {$broadcast_src} counter drop comment "broadcast source";
+        ip daddr {$broadcast_dest} counter drop comment "broadcast dest";
 
-        ################################################################# 
-        # PHASE 5: Rate Limiting (DDoS protection)
-        ################################################################# 
-        
-        # SYN flood protection
-        tcp flags syn tcp dport {$in_tcp_dport} meter syn_flood { ip saddr timeout 10s limit rate over 25/second burst 50 packets } log prefix "nft/input/drop/syn-flood " drop comment "SYN flood";
+        # Drop known scanner networks
+        ip saddr @censys4 limit rate 5/second log prefix "nft/input/drop/censys ";
+        ip saddr @censys4 drop comment "Censys scanning";
+        ip saddr {$attack_networks} limit rate 5/second log prefix "nft/input/drop/attack ";
+        ip saddr {$attack_networks} drop comment "known attackers";
 
-        # ICMP rate limiting
-        ip protocol icmp limit rate 10/second accept comment "ICMP rate limited";
+        #################################################################
+        # PHASE 5: Service Rules
+        #################################################################
 
-        ################################################################# 
-        # PHASE 6: Allowed Services
-        ################################################################# 
-        
-        # Admin access from trusted hosts
-        ip saddr {$admin_hosts} tcp dport {22} ct state new accept comment "SSH from admin";
+        # SSH: max. 3 neue Verbindungen/min pro Quelle (Admin-Hosts oben ausgenommen)
+        tcp dport 22 ct state new \
+            update @sshflood4 { ip saddr limit rate over 3/minute burst 5 packets } \
+            jump log-drop-sshflood comment "SSH flood per source";
+        tcp dport 22 ct state new accept comment "SSH (general)";
 
-        # Public services
-        tcp dport {$in_tcp_dport} ct state new accept comment "allowed TCP services";
-        udp dport {$in_udp_dport} ct state new accept comment "allowed UDP services";
+        # Mail-Ports: max. 10 neue Verbindungen/min pro Quelle (SASL-Brute-Force-Bremse)
+        tcp dport {$mail_ports} ct state new \
+            update @mailflood4 { ip saddr limit rate over 10/minute burst 5 packets } \
+            jump log-drop-mailflood comment "mail: exceed per-source rate";
 
-        # VPN traffic
-        iifname {$if_vpn} accept comment "VPN traffic";
-        
-        # Docker traffic
+        # Standard services (inkl. WireGuard 51820/udp)
+        tcp dport {$in_tcp_dport} ct state new accept comment "standard TCP services";
+        udp dport {$in_udp_dport} ct state new accept comment "standard UDP services";
+
+        # Docker and VPN interfaces
         iifname {$if_docker} accept comment "Docker traffic";
+        iifname {$if_vpn} accept comment "VPN traffic";
 
-        ################################################################# 
-        # PHASE 7: Final Drops
-        ################################################################# 
-        
-        # Use TCP reset for rejected connections
-        log prefix "nft/input/reject " limit rate 5/second ip protocol tcp reject with tcp reset comment "TCP reset";
+        # ICMP with rate limiting (Überschuss fällt auf default drop)
+        ip protocol icmp icmp type {destination-unreachable, time-exceeded, parameter-problem, echo-request, echo-reply} limit rate 10/second accept comment "ICMP";
 
-        # Log and reject everything else
-        log prefix "nft/input/reject " limit rate 5/second reject comment "default reject";
+        # FTP passive mode high ports
+        tcp dport {62000-64000} ct state new accept comment "FTP passive";
+
+        # Nextcloud Collabora Office
+        tcp dport {9980} ct state new accept comment "Collabora Office";
+
+        # Input exception chain (for custom rules)
+        iifname $if_ext jump saddr-exception;
+
+        #################################################################
+        # PHASE 6: Final Drops with Logging
+        #################################################################
+
+        limit rate 5/second log prefix "nft/input/drop ";
+        meta l4proto tcp reject with tcp reset comment "TCP reset";
+        counter drop comment "default drop";
    }
+
+   chain saddr-exception {
+        # Custom exception rules can be added here
+   }
+
+   chain log-drop-synflood {
+        limit rate 5/second log prefix "nft/input/drop/synflood "
+        counter drop
+   }
+
+   chain log-drop-sshflood {
+        limit rate 5/second log prefix "nft/input/drop/ssh-flood "
+        counter drop
+   }
+
+   chain log-drop-mailflood {
+        limit rate 5/second log prefix "nft/input/drop/mail-flood "
+        counter drop
+   }
+
+
+   #########################
+   # Outgoing IPv4-Traffic #
+   #########################
+   chain output {
+      type filter hook output priority 0; policy drop;
+
+        #################################################################
+        # PHASE 1: Fast Path
+        #################################################################
+
+        # Accept loopback
+        oifname {$if_loopback} accept comment "loopback";
+
+        # Accept established/related
+        ct state {established, related} accept comment "existing connections";
+
+        # Salt Master communication - CRITICAL: Must be before ANY security drops!
+        define salt.cscholz.io_4  = {#DATA}
+        ip daddr {$salt.cscholz.io_4} tcp dport {4505, 4506} accept comment "Minion to Salt Master";
+
+        #################################################################
+        # PHASE 2: Early Drops
+        #################################################################
+
+        # Drop invalid
+        ct state invalid counter drop comment "invalid conntrack";
+
+        # Drop broadcast
+        ip daddr {$broadcast_dest} counter drop comment "broadcast";
+
+        #################################################################
+        # PHASE 3: Standard Services
+        #################################################################
+
+        # Standard protocols
+        tcp dport {$out_tcp_dport} accept comment "standard TCP";
+        udp dport {$out_udp_dport} accept comment "standard UDP";
+
+        # ICMP (ping, PMTU, Fehlermeldungen)
+        ip protocol icmp icmp type {echo-request, destination-unreachable, time-exceeded, parameter-problem} accept comment "ICMP";
+
+        # Interface-based rules
+        oifname {$if_vpn} accept comment "VPN traffic";
+        oifname {$if_docker} accept comment "Docker traffic";
+
+        # docker-proxy (Host) zum Webmail-Browser-Container
+        oifname {$if_browser} ip daddr {$ip_browser} tcp dport 3100 accept comment "docker-proxy to webmail-browser";
+
+        #################################################################
+        # PHASE 4: Application-Specific Rules (Domain Groups)
+        # Muster: Regel 1 loggt gedrosselt, Regel 2 akzeptiert immer
+        #################################################################
+
+        # === RSPAMD GROUP ===
+        # Individual domains for documentation (resolved by build script)
+        define maps.rspamd.com_4   = {#DATA}
+        define rspamd.com_4        = {#DATA}
+        define fuzzy1.rspamd.com_4 = {#DATA}
+        define fuzzy2.rspamd.com_4 = {#DATA}
+        define openphish.com_4   = {#DATA}
+        define discovery.razor.cloudmark.com_4  = {#DATA}
+        define c303.cloudmark.com_4             = {#DATA}
+        define c302.cloudmark.com_4             = {#DATA}
+        define c301.cloudmark.com_4             = {#DATA}
+        define n002.cloudmark.com_4             = {#DATA}
+        define n001.cloudmark.com_4             = {#DATA}
+        define n003.cloudmark.com_4             = {#DATA}
+        define n004.cloudmark.com_4             = {#DATA}
+        define public.pyzor.org_4               = {#DATA}
+
+        # Grouped for efficient matching
+        define rspamd_http_hosts = {$maps.rspamd.com_4, $rspamd.com_4}
+        define rspamd_fuzzy_hosts = {$fuzzy1.rspamd.com_4, $fuzzy2.rspamd.com_4}
+        define razor_hosts = {$discovery.razor.cloudmark.com_4, $c303.cloudmark.com_4, $c302.cloudmark.com_4, $c301.cloudmark.com_4, $n002.cloudmark.com_4, $n001.cloudmark.com_4, $n003.cloudmark.com_4, $n004.cloudmark.com_4}
+
+        ip daddr {$rspamd_http_hosts} tcp dport {80, 443} ct state new counter accept comment "Rspamd HTTP";
+        ip daddr {$rspamd_fuzzy_hosts} tcp dport {11335} ct state new counter accept comment "Rspamd Fuzzy TCP";
+        ip daddr {$rspamd_fuzzy_hosts} udp dport {11335} ct state new counter accept comment "Rspamd Fuzzy UDP";
+        ip daddr {$openphish.com_4} tcp dport {443} ct state new counter accept comment "OpenPhish";
+        ip daddr {$razor_hosts} tcp dport {2703} ct state new counter accept comment "Razor";
+        ip daddr {$public.pyzor.org_4} udp dport {24441} ct state new counter accept comment "Pyzor";
+
+        # === WORDPRESS GROUP ===
+        define de.wordpress.org_4          = {#DATA}
+        define api.wordpress.org_4         = {#DATA}
+        define downloads.wordpress.org_4   = {#DATA}
+        define dashboard.wordpress.com_4   = {#DATA}
+        define plugins.svn.wordpress.org_4 = {#DATA}
+        define public-api.wordpress.com_4  = {#DATA}
+        define stats.wordpress.com_4       = {#DATA}
+        define wordpress.com_4             = {#DATA}
+        define rest.akismet.com_4          = {#DATA}
+        define de.planetwp.org_4           = {#DATA}
+        define fonts.gstatic.com_4         = {#DATA}
+
+        define wordpress_hosts = {$de.wordpress.org_4, $api.wordpress.org_4, $downloads.wordpress.org_4, $dashboard.wordpress.com_4, $plugins.svn.wordpress.org_4, $public-api.wordpress.com_4, $stats.wordpress.com_4, $wordpress.com_4, $rest.akismet.com_4, $de.planetwp.org_4, $fonts.gstatic.com_4}
+
+        ip daddr {$wordpress_hosts} tcp dport {443} ct state new limit rate 10/second log prefix "nft/output/accept/wordpress ";
+        ip daddr {$wordpress_hosts} tcp dport {443} ct state new counter accept comment "WordPress";
+
+        # === APT/PACKAGE MANAGEMENT GROUP ===
+        define ftp.uni-stuttgart.de_4 = {#DATA}
+        define packages.broadcom.com_4   = {#DATA}
+        define packages.sury.org_4    = {#DATA}
+        define registry-1.docker.io_4 = {#DATA}
+        define download.docker.com_4  = {#DATA}
+        define bugs.debian.org_4      = {#DATA}
+        define packagecloud.io_4      = {#DATA}
+
+        define apt_hosts = {$ftp.uni-stuttgart.de_4, $packages.broadcom.com_4, $packages.sury.org_4, $registry-1.docker.io_4, $download.docker.com_4, $bugs.debian.org_4, $packagecloud.io_4}
+
+        ip daddr {$apt_hosts} tcp dport {80, 443} ct state new limit rate 10/second log prefix "nft/output/accept/apt ";
+        ip daddr {$apt_hosts} tcp dport {80, 443} ct state new counter accept comment "APT";
+
+        # === LETSENCRYPT GROUP ===
+        define pypi.python.org_4                        = {#DATA}
+        define files.pythonhosted.org_4                 = {#DATA}
+        define raw.githubusercontent.com_4              = {#DATA}
+        define acme-v02.api.letsencrypt.org_4           = {#DATA}
+        define acme-staging-v02.api.letsencrypt.org_4   = {#DATA}
+
+        define letsencrypt_hosts = {$pypi.python.org_4, $files.pythonhosted.org_4, $raw.githubusercontent.com_4, $acme-v02.api.letsencrypt.org_4, $acme-staging-v02.api.letsencrypt.org_4}
+
+        ip daddr {$letsencrypt_hosts} tcp dport {80, 443} ct state new limit rate 10/second log prefix "nft/output/accept/letsencrypt ";
+        ip daddr {$letsencrypt_hosts} tcp dport {80, 443} ct state new counter accept comment "Let's Encrypt";
+
+        # === NEXTCLOUD GROUP ===
+        define updates.nextcloud.org_4              = {#DATA}
+        define www.nextcloud.com_4                  = {#DATA}
+        define www.startpage.com_4                  = {#DATA}
+        define www.eff.org_4                        = {#DATA}
+        define www.edri.org_4                       = {#DATA}
+        define lookup.nextcloud.com_4               = {#DATA}
+        define surveyserver.nextcloud.com_4         = {#DATA}
+        define download.nextcloud.com_4             = {#DATA}
+        define push-notifications.nextcloud.com_4   = {#DATA}
+        define apps.nextcloud.com_4                 = {#DATA}
+        define api.pwnedpasswords.com_4             = {#DATA}
+        define stun.nextcloud.com_4                 = {#DATA}
+        define NextcloudAppSources                  = {52.192.0.0/11}
+        define github.com                           = {140.82.112.0/20}
+
+        define nextcloud_hosts = {$updates.nextcloud.org_4, $www.nextcloud.com_4, $www.startpage.com_4, $www.eff.org_4, $www.edri.org_4, $lookup.nextcloud.com_4, $surveyserver.nextcloud.com_4, $download.nextcloud.com_4, $push-notifications.nextcloud.com_4, $apps.nextcloud.com_4, $api.pwnedpasswords.com_4, $stun.nextcloud.com_4, $NextcloudAppSources, $github.com}
+
+        ip daddr {$nextcloud_hosts} tcp dport {80, 443} ct state new limit rate 10/second log prefix "nft/output/accept/nextcloud ";
+        ip daddr {$nextcloud_hosts} tcp dport {80, 443} ct state new counter accept comment "Nextcloud";
+
+        # === CROWDSEC ===
+        define hub-cdn.crowdsec.net_4   = {#DATA}
+        ip daddr {$hub-cdn.crowdsec.net_4} tcp dport {80, 443} ct state new limit rate 10/second log prefix "nft/output/accept/crowdsec ";
+        ip daddr {$hub-cdn.crowdsec.net_4} tcp dport {80, 443} ct state new counter accept comment "CrowdSec";
+
+        # === KEYSERVER GROUP ===
+        define wwwkeys.pgp.net_4      = {#DATA}
+        define keyserver.ubuntu.com_4 = {#DATA}
+
+        define keyserver_hosts = {$wwwkeys.pgp.net_4, $keyserver.ubuntu.com_4}
+
+        ip daddr {$keyserver_hosts} tcp dport {11368-11371} ct state new limit rate 10/second log prefix "nft/output/accept/keyserver ";
+        ip daddr {$keyserver_hosts} tcp dport {11368-11371} ct state new counter accept comment "PGP keyservers";
+
+        # === PHPMYADMIN ===
+        define files.phpmyadmin.net_4 = {#DATA}
+        ip daddr {$files.phpmyadmin.net_4} tcp dport {443} ct state new limit rate 10/second log prefix "nft/output/accept/phpmyadmin ";
+        ip daddr {$files.phpmyadmin.net_4} tcp dport {443} ct state new counter accept comment "phpMyAdmin";
+
+        # === BING ===
+        define bing.com_4 = {#DATA}
+        ip daddr {$bing.com_4} tcp dport {443} ct state new limit rate 10/second log prefix "nft/output/accept/bing ";
+        ip daddr {$bing.com_4} tcp dport {443} ct state new counter accept comment "Bing";
+
+        # === FROXLOR/SYSCP ===
+        define api.qrserver.com_4       = {#DATA}
+        define version.froxlor.org_4            = {#DATA}
+        define files.froxlor.org_4              = {#DATA}
+
+        define froxlor_hosts = {$api.qrserver.com_4, $version.froxlor.org_4, $files.froxlor.org_4}
+
+        ip daddr {$froxlor_hosts} tcp dport {443} ct state new limit rate 10/second log prefix "nft/output/accept/froxlor ";
+        ip daddr {$froxlor_hosts} tcp dport {443} ct state new counter accept comment "Froxlor";
+
+        # === SPEEDTEST GROUP ===
+        define www.speedtest.net_4                = {#DATA}
+        define c.speedtest.net_4                  = {#DATA}
+        define speedtest1.dacor.de_4              = {#DATA}
+        define speedtest1.s-w-w.com_4             = {#DATA}
+        define speedtest.goetel.net_4             = {#DATA}
+        define speedtest.kntinternet.de_4         = {#DATA}
+        define speedtest.komdsl.de_4              = {#DATA}
+        define sp.netkom-line.de_4                = {#DATA}
+
+        define speedtest_https_hosts = {$www.speedtest.net_4, $c.speedtest.net_4, $speedtest1.dacor.de_4, $speedtest1.s-w-w.com_4, $speedtest.goetel.net_4, $speedtest.kntinternet.de_4, $speedtest.komdsl.de_4}
+
+        ip daddr {$speedtest_https_hosts} tcp dport {80, 443} ct state new limit rate 10/second log prefix "nft/output/accept/speedtest ";
+        ip daddr {$speedtest_https_hosts} tcp dport {80, 443} ct state new counter accept comment "Speedtest";
+        ip daddr {$sp.netkom-line.de_4} tcp dport {8080} ct state new limit rate 10/second log prefix "nft/output/accept/speedtest-alt ";
+        ip daddr {$sp.netkom-line.de_4} tcp dport {8080} ct state new counter accept comment "Speedtest alt port";
+
+        # === MISC SERVICES ===
+        define ipecho.net_4       = {#DATA}
+        ip daddr {$ipecho.net_4} tcp dport {80} ct state new limit rate 10/second log prefix "nft/output/accept/ipecho ";
+        ip daddr {$ipecho.net_4} tcp dport {80} ct state new counter accept comment "IP Echo";
+
+        define projecthoneypot.org_4    = {#DATA}
+        ip daddr {$projecthoneypot.org_4} tcp dport {80} ct state new limit rate 10/second log prefix "nft/output/accept/honeypot ";
+        ip daddr {$projecthoneypot.org_4} tcp dport {80} ct state new counter accept comment "Project Honeypot";
+
+        define production.cloudflare.docker.com_4 = {#DATA}
+        ip daddr {$production.cloudflare.docker.com_4} tcp dport {443} ct state new limit rate 10/second log prefix "nft/output/accept/docker-cf ";
+        ip daddr {$production.cloudflare.docker.com_4} tcp dport {443} ct state new counter accept comment "Docker Cloudflare";
+
+        # === MAILBOX.ORG ===
+        define imap.mailbox.org_4 = {#DATA}
+        define smtp.mailbox.org_4 = {#DATA}
+
+        define mailbox_hosts = {$imap.mailbox.org_4, $smtp.mailbox.org_4}
+
+        ip daddr {$mailbox_hosts} tcp dport {465, 993} ct state new limit rate 10/second log prefix "nft/output/accept/mailbox ";
+        ip daddr {$mailbox_hosts} tcp dport {465, 993} ct state new counter accept comment "Mailbox.org";
+
+        # Output exception chain (for custom rules)
+        oifname $if_ext jump daddr-exception;
+
+        #################################################################
+        # PHASE 5: Final Rejects with Logging
+        #################################################################
+
+        limit rate 5/second log prefix "nft/output/reject ";
+        meta l4proto tcp reject with tcp reset comment "TCP reset";
+        counter reject comment "default reject";
+   }
+
+   chain daddr-exception {
+        # Custom exception rules can be added here
+   }
+
 
    #########################
    # Forward IPv4-Traffic  #
@@ -238,52 +596,263 @@ table ip filter {
    chain forward {
         type filter hook forward priority 0; policy drop;
 
-        # VPN forwarding
-        iifname {$if_ext} oifname {$if_vpn} ip daddr {$ip_vpn} ct state {related, established} accept comment "VPN inbound";
-        iifname {$if_vpn} oifname {$if_ext} ip saddr {$ip_vpn} accept comment "VPN outbound";
+        # Drop invalid
+        ct state invalid counter drop comment "invalid conntrack";
+
+        # MSS-Clamping für WireGuard (MTU 1420): TCP-SYN in/aus dem Tunnel auf Routen-MTU begrenzen
+        oifname {$if_vpn} tcp flags syn tcp option maxseg size set rt mtu comment "MSS clamp to wg0";
+        iifname {$if_vpn} tcp flags syn tcp option maxseg size set rt mtu comment "MSS clamp from wg0";
 
         # Docker forwarding
-        iifname {$if_docker} oifname {$if_ext} accept comment "Docker outbound";
-        iifname {$if_ext} oifname {$if_docker} ct state {related, established} accept comment "Docker inbound";
+        iifname {$if_ext} oifname {$if_docker} ip daddr {$ip_docker} ct state {related, established} accept comment "Docker inbound";
+        iifname {$if_docker} oifname {$if_ext} ip saddr {$ip_docker} accept comment "Docker outbound";
 
-        # Log and reject
-        log prefix "nft/forward/reject " limit rate 5/second reject comment "default reject";
+        # Webmail-Browser forwarding (nur ins Internet, keine anderen Bridges/VPN)
+        iifname {$if_browser} oifname {$if_ext} ip saddr {$ip_browser} accept comment "webmail-browser outbound";
+        iifname {$if_ext} oifname {$if_browser} ip daddr {$ip_browser} ct state {established, related} accept comment "webmail-browser inbound";
+
+        # VPN forwarding
+        iifname {$if_vpn} oifname {$if_ext} ct state {new, related, established} accept comment "VPN to Internet";
+        iifname {$if_ext} oifname {$if_vpn} ct state {related, established} accept comment "Internet to VPN (replies only)";
+
+        # Final rejects with logging
+        limit rate 5/second log prefix "nft/forward/reject ";
+        meta l4proto tcp reject with tcp reset comment "TCP reset";
+        counter reject comment "default reject";
    }
 
    #########################
-   # Outgoing IPv4-Traffic #
+   # Docker Integration    #
+   #########################
+
+   # Docker chains (managed by Docker daemon)
+   # Ohne Hook und ohne Sprung dorthin wirkungslos; bei "iptables": false in
+   # /etc/docker/daemon.json können sie entfallen.
+   chain DOCKER {
+   }
+
+   chain DOCKER-ISOLATION-STAGE-1 {
+   }
+
+   chain DOCKER-ISOLATION-STAGE-2 {
+        oifname "docker0" counter packets 0 bytes 0 drop
+        counter packets 0 bytes 0 return
+   }
+
+   chain DOCKER-USER {
+        counter packets 0 bytes 0 return
+   }
+}
+
+
+####################
+# IPv6 Traffic     #
+####################
+table ip6 filter {
+
+        #########################
+        # Geo IP preparation    #
+        #########################
+
+        include "/etc/nftables-geoip/geoip-def-all.nft"
+        include "/etc/nftables-geoip/geoip-ipv6-interesting.nft"
+
+        chain geoip-mark-input {
+               type filter hook input priority -1; policy accept;
+               # nur neue Verbindungen: nur dort wertet der Geo-Block die Mark aus
+               ct state new meta mark set ip6 saddr map @geoip6
+        }
+
+        #########################
+        # Blocklisten (Sets)    #
+        #########################
+
+        # Censys: statische Startwerte, build_nft ergänzt die Präfixe der Censys-ASNs
+        set censys6 {
+                type ipv6_addr
+                flags interval
+                auto-merge
+                comment "Censys scanner networks"
+                elements = $censys_ipv6
+        }
+
+        #########################
+        # Per-source rate sets  #
+        #########################
+
+        set synflood6 {
+                type ipv6_addr
+                flags dynamic, timeout
+                timeout 1m
+                size 65536
+        }
+
+        set sshflood6 {
+                type ipv6_addr
+                flags dynamic, timeout
+                timeout 5m
+                size 65536
+        }
+
+        set mailflood6 {
+                type ipv6_addr
+                flags dynamic, timeout
+                timeout 5m
+                size 65536
+        }
+
+   ###############################
+   # Prerouting (invalid, scan, RPF)
+   ###############################
+   chain prerouting {
+        type filter hook prerouting priority -150; policy accept;
+
+        # Drop invalid conntrack early
+        ct state invalid limit rate 5/second log prefix "nft-6/preroute/drop/invalid ";
+        ct state invalid counter drop comment "invalid conntrack";
+
+        # Neue TCP-Verbindung muss mit reinem SYN beginnen
+        tcp flags & (fin|syn|rst|ack) != syn ct state new limit rate 5/second log prefix "nft-6/preroute/drop/scan ";
+        tcp flags & (fin|syn|rst|ack) != syn ct state new counter drop comment "non-SYN new connection";
+
+        # Reverse path filtering (requires Linux >= 4.10 and nft >= 0.7)
+        ct state new fib saddr . iif oif missing counter drop comment "reverse path filtering (new only)";
+   }
+
+   #########################
+   # Incoming IPv6-Traffic #
+   #########################
+   chain input {
+        type filter hook input priority 0; policy drop;
+
+        #################################################################
+        # PHASE 1: Fast Path
+        #################################################################
+
+        # Accept loopback
+        iifname {$if_loopback} accept comment "loopback";
+
+        # Accept established/related
+        ct state {related, established} accept comment "existing connections";
+
+        # SSH from Admin Hosts - PRIVILEGED: Before scan detection
+        ip6 saddr {$admin_hosts_ipv6} tcp dport 22 accept comment "Admin SSH (privileged)";
+
+        #################################################################
+        # PHASE 2: Early Drops
+        #################################################################
+
+        # Drop invalid
+        ct state invalid drop comment "invalid conntrack";
+
+        #################################################################
+        # PHASE 3: ICMPv6 (critical for IPv6 functionality)
+        #################################################################
+
+        # ICMPv6 is essential for IPv6 (https://tools.ietf.org/html/rfc4890#page-18)
+        icmpv6 type {destination-unreachable, packet-too-big, time-exceeded, echo-request, parameter-problem, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert} accept comment "ICMPv6";
+
+        # MLD nur link-local (RFC 4890)
+        ip6 saddr fe80::/10 icmpv6 type {mld-listener-query, mld-listener-report, mld2-listener-report} accept comment "MLD link-local";
+
+        #################################################################
+        # PHASE 4: Security Filters
+        #################################################################
+
+        # Geo-blocking
+        meta mark {$CN, $HK, $KP, $RU, $NG, $RO, $IN, $IR, $BY} ct state new drop comment "geo-block";
+
+        # Drop Censys.io scanning
+        ip6 saddr @censys6 limit rate 5/second log prefix "nft-6/input/drop/censys ";
+        ip6 saddr @censys6 drop comment "Censys scanning";
+
+        #################################################################
+        # PHASE 5: Service Rules
+        #################################################################
+
+        # SYN-Flood-Schutz pro Quelle (globaler Schutz: SYN-Cookies)
+        tcp flags & (syn|ack) == syn ct state new \
+            update @synflood6 { ip6 saddr limit rate over 50/second burst 100 packets } \
+            jump log-drop-synflood comment "SYN flood per source";
+
+        # SSH: max. 3 neue Verbindungen/min pro Quelle (Admin-Hosts oben ausgenommen)
+        tcp dport 22 ct state new \
+            update @sshflood6 { ip6 saddr limit rate over 3/minute burst 5 packets } \
+            jump log-drop-sshflood comment "SSH flood per source";
+        tcp dport 22 ct state new accept comment "SSH (general)";
+
+        # Mail-Ports: max. 10 neue Verbindungen/min pro Quelle
+        tcp dport {$mail_ports} ct state new \
+            update @mailflood6 { ip6 saddr limit rate over 10/minute burst 5 packets } \
+            jump log-drop-mailflood comment "mail: exceed per-source rate";
+
+        # Standard services (inkl. WireGuard 51820/udp)
+        tcp dport {$in_tcp_dport} ct state new accept comment "standard TCP";
+        udp dport {$in_udp_dport} ct state new accept comment "standard UDP";
+
+        # VPN interface
+        iifname {$if_vpn} accept comment "VPN traffic";
+
+        #################################################################
+        # PHASE 6: Final Drop
+        #################################################################
+
+        limit rate 5/second log prefix "nft-6/input/drop ";
+        counter drop comment "default drop";
+   }
+
+   chain log-drop-synflood {
+        limit rate 5/second log prefix "nft-6/input/drop/synflood "
+        counter drop
+   }
+
+   chain log-drop-sshflood {
+        limit rate 5/second log prefix "nft-6/input/drop/ssh-flood "
+        counter drop
+   }
+
+   chain log-drop-mailflood {
+        limit rate 5/second log prefix "nft-6/input/drop/mail-flood "
+        counter drop
+   }
+
+   #########################
+   # Outgoing IPv6-Traffic #
    #########################
    chain output {
         type filter hook output priority 0; policy drop;
-        
-        ################################################################# 
+
+        #################################################################
         # PHASE 1: Fast Path
-        ################################################################# 
-        
+        #################################################################
+
         # Accept loopback
         oifname {$if_loopback} accept comment "loopback";
 
         # Accept established/related
         ct state {related, established} accept comment "existing connections";
 
-        ################################################################# 
+        #################################################################
         # PHASE 2: Early Drops
-        ################################################################# 
-        
+        #################################################################
+
         # Drop invalid
         ct state invalid counter drop comment "invalid conntrack";
 
-        ################################################################# 
-        # PHASE 3: ICMP
-        ################################################################# 
-        
-        # ICMP
-        ip protocol icmp accept comment "ICMP";
+        #################################################################
+        # PHASE 3: ICMPv6
+        #################################################################
 
-        ################################################################# 
+        # ICMPv6 (essential for IPv6)
+        icmpv6 type {destination-unreachable, packet-too-big, time-exceeded, echo-request, parameter-problem, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert} accept comment "ICMPv6";
+
+        # MLD-Reports (link-local)
+        icmpv6 type {mld-listener-report, mld2-listener-report} accept comment "MLD";
+
+        #################################################################
         # PHASE 4: Standard Services
-        ################################################################# 
-        
+        #################################################################
+
         # Standard protocols
         tcp dport {$out_tcp_dport} accept comment "standard TCP";
         udp dport {$out_udp_dport} accept comment "standard UDP";
@@ -292,101 +861,70 @@ table ip filter {
         oifname {$if_docker} accept comment "Docker";
         oifname {$if_vpn} accept comment "VPN";
 
-        ################################################################# 
-        # PHASE 5: Application-Specific Rules (IPv4)
-        ################################################################# 
-        
-        # Example: Package repositories
-        define archive.ubuntu.com_4 = {#DATA}
-        define security.ubuntu.com_4 = {#DATA}
-        define packages.example.com_4 = {#DATA}
-        
-        define apt_hosts_4 = {$archive.ubuntu.com_4, $security.ubuntu.com_4, $packages.example.com_4}
-        
-        ip daddr {$apt_hosts_4} tcp dport {80, 443} ct state new counter log prefix "nft/output/accept/apt " limit rate 10/second accept comment "APT Repositories";
+        #################################################################
+        # PHASE 5: Application-Specific Rules (IPv6)
+        # Muster: Regel 1 loggt gedrosselt, Regel 2 akzeptiert immer
+        #################################################################
 
-        # Example: Let's Encrypt
-        define acme-v02.api.letsencrypt.org_4 = {#DATA}
-        ip daddr {$acme-v02.api.letsencrypt.org_4} tcp dport {443} ct state new counter log prefix "nft/output/accept/letsencrypt " limit rate 10/second accept comment "Let's Encrypt";
+        # WordPress (fonts only for IPv6)
+        define fonts.gstatic.com_6         = {#DATA}
+        ip6 daddr {$fonts.gstatic.com_6} tcp dport {443} ct state new limit rate 10/second log prefix "nft-6/output/accept/fonts ";
+        ip6 daddr {$fonts.gstatic.com_6} tcp dport {443} ct state new counter accept comment "Google Fonts";
 
-        # Example: CrowdSec
-        define api.crowdsec.net_4 = {#DATA}
-        ip daddr {$api.crowdsec.net_4} tcp dport {443} ct state new counter log prefix "nft/output/accept/crowdsec " limit rate 10/second accept comment "CrowdSec";
+        # APT/Packages
+        define ftp.uni-stuttgart.de_6 = {#DATA}
+        define packages.sury.org_6    = {#DATA}
+        define registry-1.docker.io_6 = {#DATA}
+        define download.docker.com_6  = {#DATA}
+        define bugs.debian.org_6      = {#DATA}
+        define packagecloud.io_6      = {#DATA}
 
-        # Example: NTP servers
-        define time.cloudflare.com_4 = {#DATA}
-        ip daddr {$time.cloudflare.com_4} udp dport {123} ct state new counter accept comment "Cloudflare NTP";
+        define apt_hosts_6 = {$ftp.uni-stuttgart.de_6, $packages.sury.org_6, $registry-1.docker.io_6, $download.docker.com_6, $bugs.debian.org_6, $packagecloud.io_6}
 
-        ################################################################# 
-        # PHASE 6: Final Drops
-        ################################################################# 
-        
-        # Use TCP reset
-        log prefix "nft/output/reject " limit rate 5/second ip protocol tcp reject with tcp reset comment "TCP reset";
+        ip6 daddr {$apt_hosts_6} tcp dport {80, 443} ct state new limit rate 10/second log prefix "nft-6/output/accept/apt ";
+        ip6 daddr {$apt_hosts_6} tcp dport {80, 443} ct state new counter accept comment "APT";
 
-        # Log and reject
-        log prefix "nft/output/reject " limit rate 5/second reject comment "default reject";
-   }
-}
+        # Let's Encrypt
+        define pypi.python.org_6                        = {#DATA}
+        define files.pythonhosted.org_6                 = {#DATA}
+        define raw.githubusercontent.com_6              = {#DATA}
+        define acme-v02.api.letsencrypt.org_6           = {#DATA}
+        define acme-staging-v02.api.letsencrypt.org_6   = {#DATA}
 
+        define letsencrypt_hosts_6 = {$pypi.python.org_6, $files.pythonhosted.org_6, $raw.githubusercontent.com_6, $acme-v02.api.letsencrypt.org_6, $acme-staging-v02.api.letsencrypt.org_6}
 
-#######################################################################################
-# IPv6 Traffic
-#######################################################################################
-table ip6 filter {
+        ip6 daddr {$letsencrypt_hosts_6} tcp dport {80, 443} ct state new limit rate 10/second log prefix "nft-6/output/accept/letsencrypt ";
+        ip6 daddr {$letsencrypt_hosts_6} tcp dport {80, 443} ct state new counter accept comment "Let's Encrypt";
 
-   #########################
-   # Incoming IPv6-Traffic #
-   #########################
-   chain input {
-        type filter hook input priority 0; policy drop;
-        
-        ################################################################# 
-        # PHASE 1: Fast Path
-        ################################################################# 
-        
-        # Accept loopback
-        iifname {$if_loopback} accept comment "loopback";
+        # Nextcloud
+        define updates.nextcloud.org_6              = {#DATA}
+        define www.nextcloud.com_6                  = {#DATA}
+        define www.eff.org_6                        = {#DATA}
+        define lookup.nextcloud.com_6               = {#DATA}
+        define surveyserver.nextcloud.com_6         = {#DATA}
+        define download.nextcloud.com_6             = {#DATA}
+        define push-notifications.nextcloud.com_6   = {#DATA}
+        define apps.nextcloud.com_6                 = {#DATA}
+        define api.pwnedpasswords.com_6             = {#DATA}
+        define stun.nextcloud.com_6                 = {#DATA}
 
-        # Accept established/related
-        ct state {established, related} accept comment "existing connections";
+        define nextcloud_hosts_6 = {$updates.nextcloud.org_6, $www.nextcloud.com_6, $www.eff.org_6, $lookup.nextcloud.com_6, $surveyserver.nextcloud.com_6, $download.nextcloud.com_6, $push-notifications.nextcloud.com_6, $apps.nextcloud.com_6, $api.pwnedpasswords.com_6, $stun.nextcloud.com_6}
 
-        ################################################################# 
-        # PHASE 2: Early Drops
-        ################################################################# 
-        
-        # Drop invalid
-        ct state invalid drop comment "invalid conntrack";
+        ip6 daddr {$nextcloud_hosts_6} tcp dport {80, 443} ct state new limit rate 10/second log prefix "nft-6/output/accept/nextcloud ";
+        ip6 daddr {$nextcloud_hosts_6} tcp dport {80, 443} ct state new counter accept comment "Nextcloud";
 
-        ################################################################# 
-        # PHASE 3: ICMPv6 (Essential for IPv6)
-        ################################################################# 
-        
-        ip6 nexthdr icmpv6 icmpv6 type {destination-unreachable, packet-too-big, time-exceeded, echo-request, parameter-problem, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, ind-neighbor-solicit, ind-neighbor-advert} accept comment "ICMPv6";
+        # CrowdSec
+        define hub-cdn.crowdsec.net_6   = {#DATA}
+        ip6 daddr {$hub-cdn.crowdsec.net_6} tcp dport {80, 443} ct state new limit rate 10/second log prefix "nft-6/output/accept/crowdsec ";
+        ip6 daddr {$hub-cdn.crowdsec.net_6} tcp dport {80, 443} ct state new counter accept comment "CrowdSec";
 
-        ################################################################# 
-        # PHASE 4: Services
-        ################################################################# 
-        
-        # Admin access
-        ip6 saddr {2001:db8::1} tcp dport {22} ct state new accept comment "SSH from admin";
+        #################################################################
+        # PHASE 6: Final Rejects
+        #################################################################
 
-        # Public services
-        tcp dport {$in_tcp_dport} ct state new accept comment "allowed TCP services";
-        udp dport {$in_udp_dport} ct state new accept comment "allowed UDP services";
-
-        # VPN
-        iifname {$if_vpn} accept comment "VPN";
-
-        ################################################################# 
-        # PHASE 5: Final Drops
-        ################################################################# 
-        
-        # Use TCP reset
-        log prefix "nft-6/input/reject " limit rate 5/second ip6 nexthdr tcp reject with tcp reset comment "TCP reset";
-
-        # Log and reject
-        log prefix "nft-6/input/reject " limit rate 5/second reject comment "default reject";
+        limit rate 5/second log prefix "nft-6/output/reject ";
+        meta l4proto tcp reject with tcp reset comment "TCP reset";
+        counter reject comment "default reject";
    }
 
    #########################
@@ -395,157 +933,89 @@ table ip6 filter {
    chain forward {
         type filter hook forward priority 0; policy drop;
 
+        # Drop invalid
+        ct state invalid counter drop comment "invalid conntrack";
+
+        # MSS-Clamping für WireGuard (MTU 1420): TCP-SYN in/aus dem Tunnel auf Routen-MTU begrenzen
+        oifname {$if_vpn} tcp flags syn tcp option maxseg size set rt mtu comment "MSS clamp to wg0";
+        iifname {$if_vpn} tcp flags syn tcp option maxseg size set rt mtu comment "MSS clamp from wg0";
+
         # VPN forwarding
         iifname {$if_ext} oifname {$if_vpn} ip6 daddr {$ip6_vpn} ct state {related, established} accept comment "VPN inbound";
         iifname {$if_vpn} oifname {$if_ext} ip6 saddr {$ip6_vpn} accept comment "VPN outbound";
 
         # ICMPv6 (essential for IPv6)
-        ip6 nexthdr icmpv6 icmpv6 type {destination-unreachable, packet-too-big, time-exceeded, echo-request, parameter-problem, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, ind-neighbor-solicit, ind-neighbor-advert} accept comment "ICMPv6";
+        icmpv6 type {destination-unreachable, packet-too-big, time-exceeded, echo-request, parameter-problem, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert} accept comment "ICMPv6";
 
-        # Use TCP reset
-        log prefix "nft-6/forward/reject " limit rate 5/second ip6 nexthdr tcp reject with tcp reset comment "TCP reset";
-
-        # Log and reject
-        log prefix "nft-6/forward/reject " limit rate 5/second reject comment "default reject";
-   }
-
-   #########################
-   # Outgoing IPv6-Traffic #
-   #########################
-   chain output {
-        type filter hook output priority 0; policy drop;
-        
-        ################################################################# 
-        # PHASE 1: Fast Path
-        ################################################################# 
-        
-        # Accept loopback
-        oifname {$if_loopback} accept comment "loopback";
-
-        # Accept established/related
-        ct state {related, established} accept comment "existing connections";
-
-        ################################################################# 
-        # PHASE 2: Early Drops
-        ################################################################# 
-        
-        # Drop invalid
-        ct state invalid counter drop comment "invalid conntrack";
-
-        ################################################################# 
-        # PHASE 3: ICMPv6
-        ################################################################# 
-        
-        # ICMPv6 (essential for IPv6)
-        ip6 nexthdr icmpv6 icmpv6 type {destination-unreachable, packet-too-big, time-exceeded, echo-request, parameter-problem, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, ind-neighbor-solicit, ind-neighbor-advert} accept comment "ICMPv6";
-
-        ################################################################# 
-        # PHASE 4: Standard Services
-        ################################################################# 
-        
-        # Standard protocols
-        tcp dport {$out_tcp_dport} accept comment "standard TCP";
-        udp dport {$out_udp_dport} accept comment "standard UDP";
-
-        # Interfaces
-        oifname {$if_docker} accept comment "Docker";
-        oifname {$if_vpn} accept comment "VPN";
-
-        ################################################################# 
-        # PHASE 5: Application-Specific Rules (IPv6)
-        ################################################################# 
-        
-        # Example: Package repositories (IPv6)
-        define archive.ubuntu.com_6 = {#DATA}
-        define security.ubuntu.com_6 = {#DATA}
-        
-        define apt_hosts_6 = {$archive.ubuntu.com_6, $security.ubuntu.com_6}
-        
-        ip6 daddr {$apt_hosts_6} tcp dport {80, 443} ct state new counter log prefix "nft-6/output/accept/apt " limit rate 10/second accept comment "APT";
-
-        # Example: Let's Encrypt (IPv6)
-        define acme-v02.api.letsencrypt.org_6 = {#DATA}
-        ip6 daddr {$acme-v02.api.letsencrypt.org_6} tcp dport {443} ct state new counter log prefix "nft-6/output/accept/letsencrypt " limit rate 10/second accept comment "Let's Encrypt";
-
-        # Example: CrowdSec (IPv6)
-        define api.crowdsec.net_6 = {#DATA}
-        ip6 daddr {$api.crowdsec.net_6} tcp dport {443} ct state new counter log prefix "nft-6/output/accept/crowdsec " limit rate 10/second accept comment "CrowdSec";
-
-        ################################################################# 
-        # PHASE 6: Final Drops
-        ################################################################# 
-        
-        # Use TCP reset
-        log prefix "nft-6/output/reject " limit rate 5/second ip6 nexthdr tcp reject with tcp reset comment "TCP reset";
-
-        # Log and reject
-        log prefix "nft-6/output/reject " limit rate 5/second reject comment "default reject";
+        # Final rejects with logging
+        limit rate 5/second log prefix "nft-6/forward/reject ";
+        meta l4proto tcp reject with tcp reset comment "TCP reset";
+        counter reject comment "default reject";
    }
 }
 
 
 #######################################################################################
-# CrowdSec Integration
+# CrowdSec Integration (Optimized)
 #######################################################################################
 #
-# This section provides integration with CrowdSec for automatic IP blocking.
-# 
 # Priority Strategy:
 # - CrowdSec runs at priority -10 (BEFORE filter @ priority 0)
 # - Banned IPs are dropped BEFORE they reach main firewall rules
 # - Maximum performance: Fewer rule checks for malicious traffic
 #
-# The cs-firewall-bouncer automatically adds IPs to these sets.
+# The cs-firewall-bouncer automatically adds IPs to these sets:
+# - crowdsec-blacklists (IPv4)
+# - crowdsec6-blacklists (IPv6)
 #
-# Installation:
-# 1. Install CrowdSec: https://doc.crowdsec.net/docs/getting_started/install
-# 2. Install bouncer: apt install crowdsec-firewall-bouncer-nftables
-# 3. Configure bouncer in /etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml:
+# ACHTUNG: "flush ruleset" oben leert diese Sets. Nach jedem Reload den
+# Bouncer neu starten, damit er die aktiven Decisions erneut einspielt.
 #
-#    mode: nftables
-#    nftables:
-#      ipv4:
-#        table: crowdsec
-#        chain: crowdsec-chain
-#        set_name: crowdsec-blacklists
-#      ipv6:
-#        table: crowdsec6
-#        chain: crowdsec6-chain
-#        set_name: crowdsec6-blacklists
+# Bouncer Configuration:
+# /etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml:
+#   nftables:
+#     ipv4:
+#       table: crowdsec
+#       chain: crowdsec-chain
+#       set_name: crowdsec-blacklists
+#     ipv6:
+#       table: crowdsec6
+#       chain: crowdsec6-chain
+#       set_name: crowdsec6-blacklists
 #
 
 table ip crowdsec {
-	# Set for banned IPv4 addresses
-	# Managed by cs-firewall-bouncer
-	set crowdsec-blacklists {
-		type ipv4_addr
-		flags timeout
-		comment "CrowdSec banned IPv4 addresses"
-	}
+        # Set for banned IPv4 addresses
+        # Managed by cs-firewall-bouncer
+        set crowdsec-blacklists {
+                type ipv4_addr
+                flags timeout
+                comment "CrowdSec banned IPv4 addresses"
+        }
 
-	# Chain runs BEFORE normal filter chain
-	chain crowdsec-chain {
-		type filter hook input priority -10; policy accept;
-		
-		# Drop banned IPs immediately with counter for statistics
-		ip saddr @crowdsec-blacklists counter drop comment "CrowdSec: drop banned IPs"
-	}
+        # Chain runs BEFORE normal filter chain
+        chain crowdsec-chain {
+                type filter hook input priority -10; policy accept;
+
+                # Drop banned IPs immediately with counter for statistics
+                ip saddr @crowdsec-blacklists counter drop comment "CrowdSec: drop banned IPs"
+        }
 }
 
 table ip6 crowdsec6 {
-	# Set for banned IPv6 addresses
-	# Managed by cs-firewall-bouncer
-	set crowdsec6-blacklists {
-		type ipv6_addr
-		flags timeout
-		comment "CrowdSec banned IPv6 addresses"
-	}
+        # Set for banned IPv6 addresses
+        # Managed by cs-firewall-bouncer
+        set crowdsec6-blacklists {
+                type ipv6_addr
+                flags timeout
+                comment "CrowdSec banned IPv6 addresses"
+        }
 
-	# Chain runs BEFORE normal filter chain
-	chain crowdsec6-chain {
-		type filter hook input priority -10; policy accept;
-		
-		# Drop banned IPs immediately with counter for statistics
-		ip6 saddr @crowdsec6-blacklists counter drop comment "CrowdSec: drop banned IPs"
-	}
+        # Chain runs BEFORE normal filter chain
+        chain crowdsec6-chain {
+                type filter hook input priority -10; policy accept;
+
+                # Drop banned IPs immediately with counter for statistics
+                ip6 saddr @crowdsec6-blacklists counter drop comment "CrowdSec: drop banned IPs"
+        }
 }
