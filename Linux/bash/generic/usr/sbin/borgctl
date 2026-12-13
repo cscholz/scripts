@@ -1,5 +1,5 @@
 #!/bin/bash
-# Version=20260914.03
+# Version=20261213.01
 # Wrapper for easy borg usage - Using deduplicated size (actual disk usage)
 
 #====================[ exit codes ]====================
@@ -45,6 +45,7 @@ USER_CONFIG="$HOME/.config/${CONFIG_NAME}"
 
 variables_initialized=false
 debug=0
+ssh_debug_cli=""
 
 #====================[ logging / debug ]====================
 # Log status message with optional newline
@@ -140,6 +141,9 @@ args=()
 for arg in "$@"; do
     if [[ "$arg" == "-v" ]]; then
         debug=1
+    elif [[ "$arg" == "--ssh-debug" ]]; then
+        # Applied after config loading, so the config cannot override it
+        ssh_debug_cli="-vv"
     else
         args+=("$arg")
     fi
@@ -213,8 +217,27 @@ if [[ "$config_loaded" -eq 1 ]]; then
         exit "$EXIT_CONFIG_ERROR"
     fi
 
-    # Build and export BORG_RSH early
-    export BORG_RSH="ssh -p ${ssh_remote_port:-22} -oStrictHostKeyChecking=no -oBatchMode=yes -i ${ssh_remote_authfile}"
+    # SSH debugging: --ssh-debug (CLI) wins over ssh_debug from the config
+    if [[ -n "$ssh_debug_cli" ]]; then
+        ssh_debug="$ssh_debug_cli"
+    fi
+    ssh_debug="${ssh_debug:-}"
+    ssh_debug_log="${ssh_debug_log:-/tmp/borgctl-ssh-debug.log}"
+    if [[ -n "$ssh_debug" && ! "$ssh_debug" =~ ^-v{1,3}$ ]]; then
+        log_status "[${RED}${CROSSMARK}${NC}] Invalid ssh_debug value: ${ssh_debug} (allowed: -v, -vv, -vvv)" 1
+        exit "$EXIT_CONFIG_ERROR"
+    fi
+
+    # Central SSH options, used by BORG_RSH and all direct ssh calls
+    ssh_opts=(-p "${ssh_remote_port:-22}" -oStrictHostKeyChecking=no -oBatchMode=yes -i "${ssh_remote_authfile}")
+    if [[ -n "$ssh_debug" ]]; then
+        # -E keeps debug output out of stdout/stderr parsing (e.g. connection test)
+        ssh_opts+=("$ssh_debug" -E "$ssh_debug_log")
+        log_status "[${YELLOW}!${NC}] SSH debug active (${ssh_debug}), log: ${ssh_debug_log}" 1
+    fi
+
+    # Build and export BORG_RSH early (borg splits this string on whitespace)
+    export BORG_RSH="ssh ${ssh_opts[*]}"
 
     # Validate compression setting (default to lz4 if not set or invalid)
     if [[ -z "${compression:-}" ]]; then
@@ -390,11 +413,8 @@ ssh_connection_test() {
     local ssh_output
     local rc
 
-    ssh_output=$(timeout "$timeout_val" ssh -p "${ssh_remote_port}" \
-        -oStrictHostKeyChecking=no \
-        -oBatchMode=yes \
+    ssh_output=$(timeout "$timeout_val" ssh "${ssh_opts[@]}" \
         -oConnectTimeout=10 \
-        -i "${ssh_remote_authfile}" \
         "${ssh_remote_user}@${ssh_remote_host}" "borg serve --info" 2>&1 <<< "" | head -1)
     rc=$?
 
@@ -469,10 +489,7 @@ check_remote_disk_space() {
     local remote_path="${ssh_remote_folder}"
 
     local available_mb
-    available_mb=$(timeout 10 ssh -p "${ssh_remote_port}" \
-        -oStrictHostKeyChecking=no \
-        -oBatchMode=yes \
-        -i "${ssh_remote_authfile}" \
+    available_mb=$(timeout 10 ssh "${ssh_opts[@]}" \
         "${ssh_remote_user}@${ssh_remote_host}" \
         "df -BM '${remote_path}' | tail -1 | awk '{print \$4}' | sed 's/M//'" 2>/dev/null)
 
@@ -1836,6 +1853,11 @@ borg_mount_point="/mnt/borgbackup_mount"
 
 # Uncomment the following line if repository was moved/relocated:
 # BORG_RELOCATED_REPO_ACCESS_IS_OK="yes"
+
+# SSH debugging (empty = off). Allowed: -v, -vv, -vvv
+# One-off alternative without editing: borgctl --ssh-debug <command>
+# ssh_debug="-vv"
+# ssh_debug_log="/tmp/borgctl-ssh-debug.log"
 EOF
 }
 
@@ -1930,6 +1952,8 @@ $(if [[ -n "${heartbeat_success_url:-}" ]]; then echo "heartbeat_success_url=\"$
 $(if [[ -n "${heartbeat_failure_url:-}" ]]; then echo "heartbeat_failure_url=\"${heartbeat_failure_url}\""; else echo "# heartbeat_failure_url=\"https://hc-ping.com/your-uuid/fail\""; fi)
 borg_mount_point="${borg_mount_point:-/mnt/borgbackup_mount}"
 $(if [[ "${BORG_RELOCATED_REPO_ACCESS_IS_OK:-no}" == "yes" ]]; then echo "BORG_RELOCATED_REPO_ACCESS_IS_OK=\"yes\""; else echo "# BORG_RELOCATED_REPO_ACCESS_IS_OK=\"yes\""; fi)
+$(if [[ -n "${ssh_debug:-}" ]]; then echo "ssh_debug=\"${ssh_debug}\""; else echo "# ssh_debug=\"-vv\""; fi)
+$(if [[ -n "${ssh_debug_log:-}" ]]; then echo "ssh_debug_log=\"${ssh_debug_log}\""; else echo "# ssh_debug_log=\"/tmp/borgctl-ssh-debug.log\""; fi)
 EOF
 
         echo -e "${GREEN}${CHECKMARK}${NC} Configuration migrated successfully!"
@@ -2015,6 +2039,13 @@ config_check_command() {
     else
         echo -e "${RED}✗${NC} Not exported"
         ((errors++))
+    fi
+
+    echo -n "Checking SSH debug... "
+    if [[ -n "${ssh_debug:-}" ]]; then
+        echo -e "${YELLOW}!${NC} Active (${ssh_debug}), log: ${ssh_debug_log}"
+    else
+        echo -e "${BLUE}i${NC} Off"
     fi
 
     echo -n "Checking BORG_RELOCATED_REPO_ACCESS_IS_OK... "
@@ -2279,6 +2310,7 @@ show_help() {
     echo
     echo -e "${b}3. Options:${nb}"
     echo "  -v          Debug mode"
+    echo "  --ssh-debug SSH debug (-vv) for this run, log: ssh_debug_log"
     echo "  -u          Self-update"
     echo
     echo -e "${b}4. Quick Start:${nb}"
