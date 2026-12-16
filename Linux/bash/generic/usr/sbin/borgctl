@@ -1,5 +1,5 @@
 #!/bin/bash
-# Version=20261213.01
+# Version=20261216.01
 # Wrapper for easy borg usage - Using deduplicated size (actual disk usage)
 
 #====================[ exit codes ]====================
@@ -46,6 +46,10 @@ USER_CONFIG="$HOME/.config/${CONFIG_NAME}"
 variables_initialized=false
 debug=0
 ssh_debug_cli=""
+# Read-only source (--source-host/--source-machine-id or --source-repo)
+source_host=""
+source_machine_id=""
+source_repo=""
 
 #====================[ logging / debug ]====================
 # Log status message with optional newline
@@ -137,18 +141,66 @@ check_config_permissions "$GLOBAL_CONFIG"
 check_config_permissions "$USER_CONFIG"
 
 #====================[ args ]====================
+# Exit with a usage error before the config is read or the repository is touched
+# Args: $1=message
+source_option_error() {
+    log_status "[${RED}${CROSSMARK}${NC}] $1" 1
+    exit "$EXIT_GENERAL_ERROR"
+}
+
 args=()
-for arg in "$@"; do
-    if [[ "$arg" == "-v" ]]; then
-        debug=1
-    elif [[ "$arg" == "--ssh-debug" ]]; then
-        # Applied after config loading, so the config cannot override it
-        ssh_debug_cli="-vv"
-    else
-        args+=("$arg")
-    fi
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -v)
+            debug=1
+            ;;
+        --ssh-debug)
+            # Applied after config loading, so the config cannot override it
+            ssh_debug_cli="-vv"
+            ;;
+        --source-host|--source-machine-id|--source-repo)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                source_option_error "Option $1 needs a value"
+            fi
+            case "$1" in
+                --source-host) source_host="$2" ;;
+                --source-machine-id) source_machine_id="$2" ;;
+                --source-repo) source_repo="$2" ;;
+            esac
+            shift
+            ;;
+        *)
+            args+=("$1")
+            ;;
+    esac
+    shift
 done
 set -- "${args[@]}"
+
+#====================[ read-only source ]====================
+# --source-host/--source-machine-id or --source-repo read the repository of another
+# host (e.g. restore on a rebuilt host). Only reading commands are allowed then, so
+# a second system never writes into that repository.
+if [[ -n "${source_host}${source_machine_id}${source_repo}" ]]; then
+    if [[ -n "$source_repo" && ( -n "$source_host" || -n "$source_machine_id" ) ]]; then
+        source_option_error "Use either --source-repo or --source-host with --source-machine-id, not both"
+    fi
+    if [[ -z "$source_repo" && ( -z "$source_host" || -z "$source_machine_id" ) ]]; then
+        source_option_error "--source-host and --source-machine-id must be given together"
+    fi
+    for source_value in "$source_host" "$source_machine_id" "$source_repo"; do
+        if [[ -n "$source_value" && ! "$source_value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            source_option_error "Invalid source value: '${source_value}' (allowed: letters, digits, '.', '_', '-')"
+        fi
+    done
+    case "${1:-} ${2:-}" in
+        "backup list"|"backup mount"|"backup restore"|"repo info")
+            ;;
+        *)
+            source_option_error "Source options are read-only: only 'backup list', 'backup mount', 'backup restore' and 'repo info' are allowed (got: '${*}')"
+            ;;
+    esac
+fi
 
 #====================[ config loading ]====================
 config_loaded=0
@@ -287,7 +339,25 @@ tempfile() {
 }
 
 # Build repository path
-repo_name=$(eval echo "${borg_repo_name_format:-}")
+if [[ -n "$source_repo" ]]; then
+    repo_name="$source_repo"
+elif [[ -n "$source_host" ]]; then
+    # Name the repository as the source host does: its hostname and machine ID in
+    # place of $(hostname) and $(cat /etc/machine-id) of borg_repo_name_format
+    # shellcheck disable=SC2016  # the literal text of the format, not an expansion
+    source_placeholders=('$(hostname)' '$(cat /etc/machine-id)')
+    repo_name_format="${borg_repo_name_format:-}"
+    if [[ "$repo_name_format" != *"${source_placeholders[0]}"* || "$repo_name_format" != *"${source_placeholders[1]}"* ]]; then
+        log_status "[${RED}${CROSSMARK}${NC}] borg_repo_name_format (${repo_name_format}) does not contain ${source_placeholders[0]} and ${source_placeholders[1]}; use --source-repo <name>" 1
+        exit "$EXIT_CONFIG_ERROR"
+    fi
+    repo_name_format="${repo_name_format//"${source_placeholders[0]}"/$source_host}"
+    repo_name_format="${repo_name_format//"${source_placeholders[1]}"/$source_machine_id}"
+    repo_name=$(eval echo "$repo_name_format")
+    unset repo_name_format source_placeholders
+else
+    repo_name=$(eval echo "${borg_repo_name_format:-}")
+fi
 if [[ -n "$repo_name" ]]; then
     repo_path="${ssh_remote_user}@${ssh_remote_host}:${ssh_remote_folder}${repo_name}"
 else
@@ -2116,12 +2186,15 @@ config_check_command() {
 show_readme() {
     cat <<'EOF'
 # borgctl - Borg Backup Wrapper Script
-Version 20251015.07
+Version 20261216.01
 
-## Changes in This Version (v.07)
-- ADDED: Warning when both global and user config exist
-- Shows which config is dominant (user config overrides global)
-- Helps prevent configuration conflicts
+## Changes in This Version (20261216.01)
+- ADDED: Read-only source options --source-host <hostname> with
+  --source-machine-id <id>, or --source-repo <name>
+- They read the repository of another host (e.g. restore on a rebuilt host)
+- With a source option only backup list, backup mount, backup restore and
+  repo info run; every other command exits before touching the repository
+- Previous (v.07): Warning when both global and user config exist
 - Previous (v.06): Fixed init-config to work without existing config file
 - Previous (v.05): Backup timeout is now configurable via borg_backup_timeout
 - Previous (v.04): Size reporting now uses Deduplicated size (actual disk usage)
@@ -2167,6 +2240,22 @@ For large backups, you can set a timeout (in seconds):
 borg_backup_timeout="7200"
 
 Leave it unset or commented out for infinite timeout (recommended for large backups).
+
+## Read-only Source (restore from another host's repository)
+The repository name comes from borg_repo_name_format, e.g.
+'$(hostname)-$(cat /etc/machine-id)'. A rebuilt or test host has its own
+hostname and machine ID and therefore looks for another repository. To read the
+repository of the original host, name it for this call only:
+
+./borgctl.sh --source-host <hostname> --source-machine-id <id> backup list
+./borgctl.sh --source-host <hostname> --source-machine-id <id> backup restore <archive> <dest> [path]
+./borgctl.sh --source-repo <name> backup list
+
+--source-host and --source-machine-id replace $(hostname) and
+$(cat /etc/machine-id) in borg_repo_name_format; --source-repo takes the
+repository name literally. Only backup list, backup mount, backup restore and
+repo info are allowed with these options; every other command is refused, so a
+second system never writes into the repository of the original host.
 
 ## Cache Rebuild
 If you restored your repository from backup or have cache issues:
@@ -2253,17 +2342,49 @@ _borgctl_complete() {
   local sub1="backup repo completion help init-config readme config-check"
   local backup_sub="create delete list mount restore"
   local repo_sub="init info health-check maintain lock-check lock-break cache-rebuild repair purge-local-cache upgrade-tam"
+  local opts="-v --ssh-debug -u --source-host --source-machine-id --source-repo"
 
-  if [[ ${cword} -eq 1 ]]; then
+  case "$prev" in
+    --source-host)
+      COMPREPLY=( $(compgen -A hostname -- "$cur") )
+      return
+      ;;
+    --source-machine-id|--source-repo)
+      COMPREPLY=()
+      return
+      ;;
+  esac
+
+  # Words before the cursor without the options (and the values of the source options)
+  local -a cmd=()
+  local i
+  for (( i=1; i<cword; i++ )); do
+    case "${words[i]}" in
+      --source-host|--source-machine-id|--source-repo) (( i++ ));;
+      -*) ;;
+      *) cmd+=("${words[i]}");;
+    esac
+  done
+
+  if [[ "$cur" == -* ]]; then
+    COMPREPLY=( $(compgen -W "${opts}" -- "$cur") )
+    return
+  fi
+
+  if [[ ${#cmd[@]} -eq 0 ]]; then
     COMPREPLY=( $(compgen -W "${sub1}" -- "$cur") )
     return
   fi
 
-  case "${words[1]}" in
-    backup) COMPREPLY=( $(compgen -W "${backup_sub}" -- "$cur") );;
-    repo)   COMPREPLY=( $(compgen -W "${repo_sub}" -- "$cur") );;
-    *)      COMPREPLY=();;
-  esac
+  if [[ ${#cmd[@]} -eq 1 ]]; then
+    case "${cmd[0]}" in
+      backup) COMPREPLY=( $(compgen -W "${backup_sub}" -- "$cur") );;
+      repo)   COMPREPLY=( $(compgen -W "${repo_sub}" -- "$cur") );;
+      *)      COMPREPLY=();;
+    esac
+    return
+  fi
+  COMPREPLY=()
 }
 complete -F _borgctl_complete borgctl
 COMP
@@ -2312,6 +2433,12 @@ show_help() {
     echo "  -v          Debug mode"
     echo "  --ssh-debug SSH debug (-vv) for this run, log: ssh_debug_log"
     echo "  -u          Self-update"
+    echo "  --source-host <hostname> --source-machine-id <id>"
+    echo "              Read the repository of another host (both required)"
+    echo "  --source-repo <name>"
+    echo "              Read the repository <name> (instead of borg_repo_name_format)"
+    echo "              Source options are read-only: only backup list, backup mount,"
+    echo "              backup restore and repo info are allowed"
     echo
     echo -e "${b}4. Quick Start:${nb}"
     echo "  1. $0 init-config"
